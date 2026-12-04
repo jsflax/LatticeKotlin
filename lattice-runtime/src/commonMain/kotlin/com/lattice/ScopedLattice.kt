@@ -17,7 +17,7 @@ class ScopedLattice internal constructor(
     val isClosed: Boolean
         get() = lattice.isClosed || scopedHandle == 0L
 
-    private fun requireOpenHandle(): Long {
+    internal fun requireOpenHandle(): Long {
         val h = scopedHandle
         if (lattice.isClosed || h == 0L) {
             throw LatticeClosedException("ScopedLattice('$scopeKey') is closed")
@@ -41,13 +41,13 @@ class ScopedLattice internal constructor(
      * Return a live [Results] query automatically isolated to [scopeKey].
      */
     fun <T : LatticeObject> objects(type: KClass<T>): Results<T> {
-        val h = requireOpenHandle()
+        requireOpenHandle()
         val tableName = lattice.tableNameFor(type)
         return Results(
             tableName = tableName,
             type = type,
             lattice = lattice,
-            scopedHandle = h,
+            scoped = this,
             scopeKey = scopeKey
         )
     }

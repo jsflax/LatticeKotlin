@@ -557,4 +557,26 @@ class Lattice400SyncV2NativeTests {
             db.sendEphemeral(outbound)
         }
     }
+
+    @Test
+    fun testScopedResultsThrowsLatticeClosedExceptionAfterScopeCloses() {
+        val db = Lattice(freshPath("scoped_results_closed"), NativeScopedItem::class).also { dbs += it }
+        val escapedResults = db.scoped("room:closed").use { scope ->
+            scope.add(NativeScopedItem().apply { slug = "k1"; title = "Alive"; score = 7 })
+            val res = scope.objects<NativeScopedItem>()
+            assertEquals(1, res.count)
+            assertEquals(listOf("Alive"), res.toList().map { it.title })
+            res
+        }
+
+        // Regression (#88): Results<T> escaping a closed ScopedLattice must throw
+        // LatticeClosedException cleanly rather than dereferencing a freed native handle.
+        assertFailsWith<LatticeClosedException> { escapedResults.count }
+        assertFailsWith<LatticeClosedException> { escapedResults.toList() }
+        assertFailsWith<LatticeClosedException> {
+            escapedResults.where { it.int("score") gte 0 }.toList()
+        }
+        assertFailsWith<LatticeClosedException> { escapedResults.deleteAll() }
+        assertFailsWith<LatticeClosedException> { escapedResults.observe {} }
+    }
 }

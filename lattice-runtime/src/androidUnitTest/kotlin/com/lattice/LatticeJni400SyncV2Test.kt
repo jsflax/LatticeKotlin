@@ -282,5 +282,16 @@ class LatticeJni400SyncV2Test {
         repeat(10) { i -> ringDb.add(JniHistoryItem().apply { note = "r-$i" }) }
         val ringCount = NativeBridge.queryCount(ringDb.nativeDbHandle, "AuditLog", null)
         assertTrue(ringCount in 1..4, "Expected 1..4 AuditLog rows, got $ringCount")
+
+        // Regression (#88): Results<T> escaping a closed ScopedLattice must throw LatticeClosedException
+        val escaped = db.scoped("room:closed-jni").use { scope ->
+            scope.add(JniScopedItem().apply { slug = "jni-closed"; title = "BeforeClose"; score = 5 })
+            scope.objects<JniScopedItem>()
+        }
+        assertFailsWith<LatticeClosedException> { escaped.count }
+        assertFailsWith<LatticeClosedException> { escaped.toList() }
+        assertFailsWith<LatticeClosedException> {
+            escaped.where { it.int("score") gte 0 }.toList()
+        }
     }
 }
