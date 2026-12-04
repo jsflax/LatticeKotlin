@@ -353,6 +353,8 @@ JNIEXPORT jlong JNICALL JNI_FN(nativeOpenDbV2)(
     jint uploadCoalesceMs,
     jint backgroundSyncManaged,
     jint syncAutostart,
+    jint localHistoryMode,
+    jlong localHistoryMaxRows,
     jobjectArray migrationTables,
     jobject migrationTransform
 ) {
@@ -528,6 +530,8 @@ JNIEXPORT jlong JNICALL JNI_FN(nativeOpenDbV2)(
     if (uploadCoalesceMs >= 0) opts.upload_coalesce_ms = (int32_t)uploadCoalesceMs;
     if (backgroundSyncManaged >= 0) opts.background_sync_managed = (int32_t)backgroundSyncManaged;
     if (syncAutostart >= 0) opts.sync_autostart = (int32_t)syncAutostart;
+    if (localHistoryMode >= 0) opts.local_history_mode = (int32_t)localHistoryMode;
+    if (localHistoryMaxRows > 0) opts.local_history_max_rows = (int64_t)localHistoryMaxRows;
 
     jsize num_mig_tables = (migrationTables && migrationTransform)
         ? (*env)->GetArrayLength(env, migrationTables) : 0;
@@ -650,7 +654,7 @@ JNIEXPORT jlong JNICALL JNI_FN(nativeCreateDbWithSchemaArrays)(
         env, thiz, path, tableNames, propertyCounts, propNames, NULL,
         propTypes, propKinds, propNullable, propTargetTables, propLinkTables,
         propFlags, NULL, NULL, NULL, NULL, 0, syncEndpoint, authToken,
-        1, -1, -1, -1, -1, -1, NULL, NULL, -1, -1, NULL, 0, -1, -1, -1, -1, NULL, NULL
+        1, -1, -1, -1, -1, -1, NULL, NULL, -1, -1, NULL, 0, -1, -1, -1, -1, -1, -1, NULL, NULL
     );
 }
 
@@ -2469,4 +2473,341 @@ JNIEXPORT jboolean JNICALL JNI_FN(nativeCancelBackgroundSync)(JNIEnv* env, jobje
     (void)env; (void)thiz;
     lattice_db_t* db = (lattice_db_t*)(intptr_t)dbHandle;
     return (db != NULL && lattice_db_cancel_background_sync(db)) ? JNI_TRUE : JNI_FALSE;
+}
+
+// =============================================================================
+// ScopedLattice & Binary Sync v2 (4.0.0 / CAPI 1.3.0)
+// =============================================================================
+
+JNIEXPORT jlong JNICALL JNI_FN(nativeScopedCreate)(JNIEnv* env, jobject thiz, jlong dbHandle, jstring scopeKey) {
+    (void)thiz;
+    lattice_db_t* db = (lattice_db_t*)(intptr_t)dbHandle;
+    if (db == NULL || scopeKey == NULL) return 0;
+    char* c_scope = jstring_to_cstring(env, scopeKey);
+    lattice_scoped_t* scoped = lattice_scoped_create(db, c_scope);
+    free(c_scope);
+    return (jlong)(intptr_t)scoped;
+}
+
+JNIEXPORT void JNICALL JNI_FN(nativeScopedRelease)(JNIEnv* env, jobject thiz, jlong scopedHandle) {
+    (void)env; (void)thiz;
+    lattice_scoped_t* scoped = (lattice_scoped_t*)(intptr_t)scopedHandle;
+    if (scoped != NULL) lattice_scoped_release(scoped);
+}
+
+JNIEXPORT jstring JNICALL JNI_FN(nativeScopedGetScopeKey)(JNIEnv* env, jobject thiz, jlong scopedHandle) {
+    (void)thiz;
+    const lattice_scoped_t* scoped = (const lattice_scoped_t*)(intptr_t)scopedHandle;
+    if (scoped == NULL) return NULL;
+    return cstring_to_jstring(env, lattice_scoped_get_scope_key(scoped));
+}
+
+JNIEXPORT jlong JNICALL JNI_FN(nativeScopedAdd)(JNIEnv* env, jobject thiz, jlong scopedHandle, jlong objectHandle) {
+    (void)env; (void)thiz;
+    lattice_scoped_t* scoped = (lattice_scoped_t*)(intptr_t)scopedHandle;
+    lattice_object_t* obj = (lattice_object_t*)(intptr_t)objectHandle;
+    if (scoped == NULL || obj == NULL) return 0;
+    lattice_object_t* managed = lattice_scoped_add(scoped, obj);
+    return (jlong)(intptr_t)managed;
+}
+
+JNIEXPORT jlong JNICALL JNI_FN(nativeScopedAddPreservingGlobalId)(
+    JNIEnv* env, jobject thiz, jlong scopedHandle, jlong objectHandle, jstring globalId
+) {
+    (void)thiz;
+    lattice_scoped_t* scoped = (lattice_scoped_t*)(intptr_t)scopedHandle;
+    lattice_object_t* obj = (lattice_object_t*)(intptr_t)objectHandle;
+    if (scoped == NULL || obj == NULL || globalId == NULL) return 0;
+    char* c_gid = jstring_to_cstring(env, globalId);
+    lattice_object_t* managed = lattice_scoped_add_preserving_global_id(scoped, obj, c_gid);
+    free(c_gid);
+    return (jlong)(intptr_t)managed;
+}
+
+JNIEXPORT jlongArray JNICALL JNI_FN(nativeScopedQuery)(
+    JNIEnv* env, jobject thiz,
+    jlong scopedHandle, jstring tableName, jstring whereClause,
+    jstring orderBy, jint limit, jlong offset
+) {
+    (void)thiz;
+    lattice_scoped_t* scoped = (lattice_scoped_t*)(intptr_t)scopedHandle;
+    if (scoped == NULL || tableName == NULL) return (*env)->NewLongArray(env, 0);
+    char* c_table = jstring_to_cstring(env, tableName);
+    char* c_where = jstring_to_cstring(env, whereClause);
+    char* c_order = jstring_to_cstring(env, orderBy);
+    lattice_results_t* results = lattice_scoped_query(scoped, c_table, c_where, c_order, (int64_t)limit, (int64_t)offset);
+    free(c_table);
+    free(c_where);
+    free(c_order);
+    return extract_results_handles_and_free(env, results);
+}
+
+JNIEXPORT jint JNICALL JNI_FN(nativeScopedCount)(
+    JNIEnv* env, jobject thiz, jlong scopedHandle, jstring tableName, jstring whereClause
+) {
+    (void)thiz;
+    lattice_scoped_t* scoped = (lattice_scoped_t*)(intptr_t)scopedHandle;
+    if (scoped == NULL || tableName == NULL) return 0;
+    char* c_table = jstring_to_cstring(env, tableName);
+    char* c_where = jstring_to_cstring(env, whereClause);
+    size_t count = lattice_scoped_count(scoped, c_table, c_where);
+    free(c_table);
+    free(c_where);
+    return (jint)count;
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(nativeEnableSyncV2)(
+    JNIEnv* env, jobject thiz,
+    jlong dbHandle,
+    jstring wssEndpoint,
+    jint authMode,
+    jstring authToken,
+    jstring clientId,
+    jlong actorHash,
+    jbyteArray schemaDigest,
+    jstring pinnedServerCertSha256,
+    jint maxFrameBytes,
+    jboolean enableZstd,
+    jboolean enableIntern,
+    jboolean autoReconnect
+) {
+    (void)thiz;
+    lattice_db_t* db = (lattice_db_t*)(intptr_t)dbHandle;
+    if (db == NULL || wssEndpoint == NULL) return JNI_FALSE;
+
+    char* c_endpoint = jstring_to_cstring(env, wssEndpoint);
+    char* c_token = jstring_to_cstring(env, authToken);
+    char* c_client_id = jstring_to_cstring(env, clientId);
+    char* c_pin = jstring_to_cstring(env, pinnedServerCertSha256);
+
+    jsize digest_len = schemaDigest ? (*env)->GetArrayLength(env, schemaDigest) : 0;
+    jbyte* digest_bytes = (schemaDigest && digest_len > 0)
+        ? (*env)->GetByteArrayElements(env, schemaDigest, NULL) : NULL;
+
+    lattice_sync_v2_options_t opts;
+    lattice_sync_v2_options_init(&opts);
+    opts.wss_endpoint = c_endpoint;
+    opts.auth_mode = (int32_t)authMode;
+    opts.auth_token = c_token;
+    opts.client_id = c_client_id;
+    opts.actor_hash = (uint32_t)actorHash;
+    if (digest_bytes != NULL && digest_len > 0) {
+        opts.schema_digest = (const uint8_t*)digest_bytes;
+        opts.schema_digest_size = (size_t)digest_len;
+    }
+    opts.pinned_server_certificate_sha256 = c_pin;
+    if (maxFrameBytes > 0) opts.max_frame_bytes = (uint32_t)maxFrameBytes;
+    opts.enable_zstd = (enableZstd != JNI_FALSE);
+    opts.enable_intern = (enableIntern != JNI_FALSE);
+    opts.auto_reconnect = (autoReconnect != JNI_FALSE);
+
+    lattice_status_t st = lattice_db_enable_sync_v2(db, &opts);
+
+    if (digest_bytes != NULL) (*env)->ReleaseByteArrayElements(env, schemaDigest, digest_bytes, JNI_ABORT);
+    free(c_endpoint);
+    free(c_token);
+    free(c_client_id);
+    free(c_pin);
+    return st == LATTICE_OK ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(nativeDisableSyncV2)(JNIEnv* env, jobject thiz, jlong dbHandle) {
+    (void)env; (void)thiz;
+    lattice_db_t* db = (lattice_db_t*)(intptr_t)dbHandle;
+    return (db != NULL && lattice_db_disable_sync_v2(db) == LATTICE_OK) ? JNI_TRUE : JNI_FALSE;
+}
+
+static jboolean jni_sync_v2_scope_list_op(
+    JNIEnv* env,
+    jlong dbHandle,
+    jobjectArray scopeKeys,
+    lattice_status_t (*op)(lattice_db_t*, const char* const*, size_t)
+) {
+    lattice_db_t* db = (lattice_db_t*)(intptr_t)dbHandle;
+    if (db == NULL) return JNI_FALSE;
+    jsize count = scopeKeys ? (*env)->GetArrayLength(env, scopeKeys) : 0;
+    char** c_scopes = (count > 0) ? (char**)calloc((size_t)count, sizeof(char*)) : NULL;
+    for (jsize i = 0; i < count; i++) {
+        jstring j_s = (jstring)(*env)->GetObjectArrayElement(env, scopeKeys, i);
+        c_scopes[i] = jstring_to_cstring(env, j_s);
+        if (j_s) (*env)->DeleteLocalRef(env, j_s);
+    }
+    lattice_status_t st = op(db, (const char* const*)c_scopes, (size_t)count);
+    if (c_scopes != NULL) {
+        for (jsize i = 0; i < count; i++) free(c_scopes[i]);
+        free(c_scopes);
+    }
+    return st == LATTICE_OK ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(nativeSyncV2Subscribe)(
+    JNIEnv* env, jobject thiz, jlong dbHandle, jobjectArray scopeKeys
+) {
+    (void)thiz;
+    return jni_sync_v2_scope_list_op(env, dbHandle, scopeKeys, lattice_sync_v2_subscribe);
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(nativeSyncV2Unsubscribe)(
+    JNIEnv* env, jobject thiz, jlong dbHandle, jobjectArray scopeKeys
+) {
+    (void)thiz;
+    return jni_sync_v2_scope_list_op(env, dbHandle, scopeKeys, lattice_sync_v2_unsubscribe);
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(nativeEvictScope)(JNIEnv* env, jobject thiz, jlong dbHandle, jstring scopeKey) {
+    (void)thiz;
+    lattice_db_t* db = (lattice_db_t*)(intptr_t)dbHandle;
+    if (db == NULL || scopeKey == NULL) return JNI_FALSE;
+    char* c_scope = jstring_to_cstring(env, scopeKey);
+    lattice_status_t st = lattice_evict_scope(db, c_scope);
+    free(c_scope);
+    return st == LATTICE_OK ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(nativeSyncV2SendEphemeral)(
+    JNIEnv* env, jobject thiz,
+    jlong dbHandle, jstring scopeKey, jbyteArray streamId, jlong seq, jbyteArray payload
+) {
+    (void)thiz;
+    lattice_db_t* db = (lattice_db_t*)(intptr_t)dbHandle;
+    if (db == NULL || scopeKey == NULL || streamId == NULL) return JNI_FALSE;
+    if ((*env)->GetArrayLength(env, streamId) != 16) return JNI_FALSE;
+
+    char* c_scope = jstring_to_cstring(env, scopeKey);
+    jbyte* sid_bytes = (*env)->GetByteArrayElements(env, streamId, NULL);
+    jsize payload_len = payload ? (*env)->GetArrayLength(env, payload) : 0;
+    jbyte* payload_bytes = (payload && payload_len > 0)
+        ? (*env)->GetByteArrayElements(env, payload, NULL) : NULL;
+
+    lattice_ephemeral_delta_t delta;
+    lattice_ephemeral_delta_init(&delta);
+    delta.scope_key = c_scope;
+    memcpy(delta.stream_id, sid_bytes, 16);
+    delta.seq = (uint64_t)seq;
+    if (payload_bytes != NULL && payload_len > 0) {
+        delta.payload = (const uint8_t*)payload_bytes;
+        delta.payload_size = (size_t)payload_len;
+    }
+
+    lattice_status_t st = lattice_sync_v2_send_ephemeral(db, &delta);
+
+    (*env)->ReleaseByteArrayElements(env, streamId, sid_bytes, JNI_ABORT);
+    if (payload_bytes != NULL) (*env)->ReleaseByteArrayElements(env, payload, payload_bytes, JNI_ABORT);
+    free(c_scope);
+    return st == LATTICE_OK ? JNI_TRUE : JNI_FALSE;
+}
+
+static void ephemeral_delta_jni_cb(void* raw_ctx, const lattice_ephemeral_delta_t* delta) {
+    sync_observer_ctx_t* ctx = (sync_observer_ctx_t*)raw_ctx;
+    if (!ctx || !ctx->callback || !delta) return;
+    int needs_detach = 0;
+    JNIEnv* env = attach_jvm_thread(&needs_detach);
+    if (!env) return;
+
+    jstring j_scope = cstring_to_jstring(env, delta->scope_key ? delta->scope_key : "");
+    jbyteArray j_sid = (*env)->NewByteArray(env, 16);
+    if (j_sid) {
+        (*env)->SetByteArrayRegion(env, j_sid, 0, 16, (const jbyte*)delta->stream_id);
+    }
+    jclass longClass = (*env)->FindClass(env, "java/lang/Long");
+    jmethodID valueOf = (*env)->GetStaticMethodID(env, longClass, "valueOf", "(J)Ljava/lang/Long;");
+    jobject j_seq = (*env)->CallStaticObjectMethod(env, longClass, valueOf, (jlong)delta->seq);
+
+    jbyteArray j_payload = (*env)->NewByteArray(env, (jsize)delta->payload_size);
+    if (j_payload && delta->payload && delta->payload_size > 0) {
+        (*env)->SetByteArrayRegion(env, j_payload, 0, (jsize)delta->payload_size, (const jbyte*)delta->payload);
+    }
+
+    (*env)->CallObjectMethod(env, ctx->callback, ctx->invokeMethod, j_scope, j_sid, j_seq, j_payload);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+
+    if (j_scope) (*env)->DeleteLocalRef(env, j_scope);
+    if (j_sid) (*env)->DeleteLocalRef(env, j_sid);
+    if (j_seq) (*env)->DeleteLocalRef(env, j_seq);
+    if (j_payload) (*env)->DeleteLocalRef(env, j_payload);
+    if (longClass) (*env)->DeleteLocalRef(env, longClass);
+    detach_jvm_thread(needs_detach);
+}
+
+JNIEXPORT jlong JNICALL JNI_FN(nativeSyncV2ObserveEphemeral)(
+    JNIEnv* env, jobject thiz, jlong dbHandle, jobject callback
+) {
+    (void)thiz;
+    lattice_db_t* db = (lattice_db_t*)(intptr_t)dbHandle;
+    if (!db || !callback) return 0;
+    jclass cls = (*env)->GetObjectClass(env, callback);
+    jmethodID inv = (*env)->GetMethodID(
+        env, cls, "invoke",
+        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+    );
+    (*env)->DeleteLocalRef(env, cls);
+    if (!inv) return 0;
+
+    sync_observer_ctx_t* ctx = (sync_observer_ctx_t*)malloc(sizeof(sync_observer_ctx_t));
+    if (!ctx) return 0;
+    ctx->callback = (*env)->NewGlobalRef(env, callback);
+    ctx->invokeMethod = inv;
+    uint64_t tok = lattice_sync_v2_observe_ephemeral(db, ctx, ephemeral_delta_jni_cb, destroy_sync_observer_ctx);
+    if (tok == 0) {
+        (*env)->DeleteGlobalRef(env, ctx->callback);
+        free(ctx);
+    }
+    return (jlong)tok;
+}
+
+JNIEXPORT void JNICALL JNI_FN(nativeSyncV2RemoveEphemeralObserver)(
+    JNIEnv* env, jobject thiz, jlong dbHandle, jlong token
+) {
+    (void)env; (void)thiz;
+    lattice_db_t* db = (lattice_db_t*)(intptr_t)dbHandle;
+    if (db != NULL && token != 0) {
+        lattice_sync_v2_remove_ephemeral_observer(db, (uint64_t)token);
+    }
+}
+
+JNIEXPORT jlongArray JNICALL JNI_FN(nativeSyncV2GetScopeStatus)(
+    JNIEnv* env, jobject thiz, jlong dbHandle, jstring scopeKey
+) {
+    (void)thiz;
+    lattice_db_t* db = (lattice_db_t*)(intptr_t)dbHandle;
+    if (db == NULL || scopeKey == NULL) return NULL;
+    char* c_scope = jstring_to_cstring(env, scopeKey);
+    lattice_scope_status_t st;
+    lattice_scope_status_init(&st);
+    lattice_status_t rc = lattice_sync_v2_get_scope_status(db, c_scope, &st);
+    free(c_scope);
+    if (rc != LATTICE_OK) return NULL;
+
+    jlong vals[3] = {
+        (jlong)st.watermark_seq,
+        (jlong)st.state,
+        st.pinned ? 1 : 0
+    };
+    jlongArray arr = (*env)->NewLongArray(env, 3);
+    if (arr) (*env)->SetLongArrayRegion(env, arr, 0, 3, vals);
+    return arr;
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(nativeSyncV2SetScopePinned)(
+    JNIEnv* env, jobject thiz, jlong dbHandle, jstring scopeKey, jboolean pinned
+) {
+    (void)thiz;
+    lattice_db_t* db = (lattice_db_t*)(intptr_t)dbHandle;
+    if (db == NULL || scopeKey == NULL) return JNI_FALSE;
+    char* c_scope = jstring_to_cstring(env, scopeKey);
+    lattice_status_t st = lattice_sync_v2_set_scope_pinned(db, c_scope, pinned != JNI_FALSE);
+    free(c_scope);
+    return st == LATTICE_OK ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(nativeSyncV2RefreshAuth)(
+    JNIEnv* env, jobject thiz, jlong dbHandle, jint authMode, jstring authToken
+) {
+    (void)thiz;
+    lattice_db_t* db = (lattice_db_t*)(intptr_t)dbHandle;
+    if (db == NULL) return JNI_FALSE;
+    char* c_token = jstring_to_cstring(env, authToken);
+    lattice_status_t st = lattice_sync_v2_refresh_auth(db, (int32_t)authMode, c_token);
+    free(c_token);
+    return st == LATTICE_OK ? JNI_TRUE : JNI_FALSE;
 }

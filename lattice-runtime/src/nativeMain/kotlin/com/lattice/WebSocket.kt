@@ -37,12 +37,12 @@ object LatticeNetworkBridge {
      * This factory will be used by all Lattice databases for sync.
      */
     fun setGlobalFactory(factory: LatticeWebSocketFactory) {
-        // Clean up old factory if exists
-        globalFactoryBridge?.release()
-
+        val previous = globalFactoryBridge
         val bridge = FactoryBridge(factory)
         globalFactoryBridge = bridge
         lattice_set_network_factory(bridge.cFactory)
+        // Release the previous factory AFTER C++ points to the new one
+        previous?.release()
     }
 
     /**
@@ -77,8 +77,9 @@ object LatticeNetworkBridge {
         }
 
         fun release() {
+            // `lattice_network_factory_release` invokes `destroyFactoryCallback`,
+            // which disposes `stableRef` once.
             lattice_network_factory_release(cFactory)
-            stableRef.dispose()
         }
 
         fun createWebSocket(): CPointer<lattice_websocket_client_t>? {
@@ -258,7 +259,6 @@ private fun createWebSocketCallback(userData: COpaquePointer?): CPointer<lattice
 private fun destroyFactoryCallback(userData: COpaquePointer?) {
     if (userData == null) return
     val ref = userData.asStableRef<LatticeNetworkBridge.FactoryBridge>()
-    ref.get().release()
     ref.dispose()
 }
 

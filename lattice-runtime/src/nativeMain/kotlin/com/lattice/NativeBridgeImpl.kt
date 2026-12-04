@@ -32,6 +32,9 @@ internal actual object NativeBridge {
     private fun Long.toCancelPtr(): CPointer<lattice_sync_cancellation_t>? =
         if (this == 0L) null else interpretCPointer(this.toNativePtr())
 
+    private fun Long.toScopedPtr(): CPointer<lattice_scoped_t>? =
+        if (this == 0L) null else interpretCPointer(this.toNativePtr())
+
     // ========== Database Lifecycle ==========
 
     actual fun createDbInMemory(): Long =
@@ -100,6 +103,8 @@ internal actual object NativeBridge {
         uploadCoalesceMs = -1,
         backgroundSyncManaged = -1,
         syncAutostart = -1,
+        localHistoryMode = -1,
+        localHistoryMaxRows = -1L,
         migrationTables = emptyArray(),
         migrationTransform = null
     )
@@ -170,6 +175,8 @@ internal actual object NativeBridge {
         uploadCoalesceMs: Int,
         backgroundSyncManaged: Int,
         syncAutostart: Int,
+        localHistoryMode: Int,
+        localHistoryMaxRows: Long,
         migrationTables: Array<String>,
         migrationTransform: ((tableName: String, oldRowJson: String) -> String?)?
     ): Long = memScoped {
@@ -248,6 +255,8 @@ internal actual object NativeBridge {
         if (uploadCoalesceMs >= 0) opts.upload_coalesce_ms = uploadCoalesceMs
         if (backgroundSyncManaged >= 0) opts.background_sync_managed = backgroundSyncManaged
         if (syncAutostart >= 0) opts.sync_autostart = syncAutostart
+        if (localHistoryMode >= 0) opts.local_history_mode = localHistoryMode
+        if (localHistoryMaxRows > 0L) opts.local_history_max_rows = localHistoryMaxRows
 
         val migRef: StableRef<(String, String) -> String?>? =
             migrationTransform?.let { StableRef.create(it) }
@@ -1021,4 +1030,212 @@ internal actual object NativeBridge {
 
     actual fun lastAttachError(dbHandle: Long): String? =
         dbHandle.toDbPtr()?.let { lattice_db_last_attach_error(it)?.toKString() }
+
+    // ========== ScopedLattice & Binary Sync v2 (4.0.0 / CAPI 1.3.0) ==========
+
+    actual fun scopedCreate(dbHandle: Long, scopeKey: String): Long {
+        val db = dbHandle.toDbPtr() ?: return 0L
+        return lattice_scoped_create(db, scopeKey)?.rawValue?.toLong() ?: 0L
+    }
+
+    actual fun scopedRelease(scopedHandle: Long) {
+        scopedHandle.toScopedPtr()?.let { lattice_scoped_release(it) }
+    }
+
+    actual fun scopedGetScopeKey(scopedHandle: Long): String? =
+        scopedHandle.toScopedPtr()?.let { lattice_scoped_get_scope_key(it)?.toKString() }
+
+    actual fun scopedAdd(scopedHandle: Long, objectHandle: Long): Long {
+        val scoped = scopedHandle.toScopedPtr() ?: return 0L
+        val obj = objectHandle.toObjectPtr() ?: return 0L
+        return lattice_scoped_add(scoped, obj)?.rawValue?.toLong() ?: 0L
+    }
+
+    actual fun scopedAddPreservingGlobalId(
+        scopedHandle: Long,
+        objectHandle: Long,
+        globalId: String
+    ): Long {
+        val scoped = scopedHandle.toScopedPtr() ?: return 0L
+        val obj = objectHandle.toObjectPtr() ?: return 0L
+        return lattice_scoped_add_preserving_global_id(scoped, obj, globalId)?.rawValue?.toLong() ?: 0L
+    }
+
+    actual fun scopedQuery(
+        scopedHandle: Long,
+        tableName: String,
+        whereClause: String?,
+        orderBy: String?,
+        limit: Int,
+        offset: Long
+    ): LongArray {
+        val scoped = scopedHandle.toScopedPtr() ?: return LongArray(0)
+        val resultsPtr = lattice_scoped_query(scoped, tableName, whereClause, orderBy, limit.toLong(), offset)
+            ?: return LongArray(0)
+        val count = lattice_results_count(resultsPtr).toInt()
+        val handles = LongArray(count) { i ->
+            lattice_results_get(resultsPtr, i.convert())?.rawValue?.toLong() ?: 0L
+        }
+        lattice_results_free(resultsPtr)
+        return handles
+    }
+
+    actual fun scopedCount(scopedHandle: Long, tableName: String, whereClause: String?): Int {
+        val scoped = scopedHandle.toScopedPtr() ?: return 0
+        return lattice_scoped_count(scoped, tableName, whereClause).toInt()
+    }
+
+    actual fun enableSyncV2(
+        dbHandle: Long,
+        wssEndpoint: String,
+        authMode: Int,
+        authToken: String?,
+        clientId: String?,
+        actorHash: Long,
+        schemaDigest: ByteArray?,
+        pinnedServerCertSha256: String?,
+        maxFrameBytes: Int,
+        enableZstd: Boolean,
+        enableIntern: Boolean,
+        autoReconnect: Boolean
+    ): Boolean = memScoped {
+        val db = dbHandle.toDbPtr() ?: return false
+        val opts = alloc<lattice_sync_v2_options_t>()
+        lattice_sync_v2_options_init(opts.ptr)
+        opts.wss_endpoint = wssEndpoint.cstr.ptr
+        opts.auth_mode = authMode
+        if (authToken != null) opts.auth_token = authToken.cstr.ptr
+        if (clientId != null) opts.client_id = clientId.cstr.ptr
+        opts.actor_hash = actorHash.toUInt()
+        if (schemaDigest != null && schemaDigest.isNotEmpty()) {
+            val digestArr = allocArray<UByteVar>(schemaDigest.size)
+            for (i in schemaDigest.indices) {
+                digestArr[i] = schemaDigest[i].toUByte()
+            }
+            opts.schema_digest = digestArr
+            opts.schema_digest_size = schemaDigest.size.toULong()
+        }
+        if (pinnedServerCertSha256 != null) {
+            opts.pinned_server_certificate_sha256 = pinnedServerCertSha256.cstr.ptr
+        }
+        if (maxFrameBytes > 0) opts.max_frame_bytes = maxFrameBytes.toUInt()
+        opts.enable_zstd = enableZstd
+        opts.enable_intern = enableIntern
+        opts.auto_reconnect = autoReconnect
+        lattice_db_enable_sync_v2(db, opts.ptr) == LATTICE_OK
+    }
+
+    actual fun disableSyncV2(dbHandle: Long): Boolean {
+        val db = dbHandle.toDbPtr() ?: return false
+        return lattice_db_disable_sync_v2(db) == LATTICE_OK
+    }
+
+    actual fun syncV2Subscribe(dbHandle: Long, scopeKeys: Array<String>): Boolean = memScoped {
+        val db = dbHandle.toDbPtr() ?: return false
+        val ptrs = if (scopeKeys.isNotEmpty()) {
+            val arr = allocArray<CPointerVar<ByteVar>>(scopeKeys.size)
+            scopeKeys.forEachIndexed { idx, s -> arr[idx] = s.cstr.ptr }
+            arr
+        } else null
+        lattice_sync_v2_subscribe(db, ptrs, scopeKeys.size.toULong()) == LATTICE_OK
+    }
+
+    actual fun syncV2Unsubscribe(dbHandle: Long, scopeKeys: Array<String>): Boolean = memScoped {
+        val db = dbHandle.toDbPtr() ?: return false
+        val ptrs = if (scopeKeys.isNotEmpty()) {
+            val arr = allocArray<CPointerVar<ByteVar>>(scopeKeys.size)
+            scopeKeys.forEachIndexed { idx, s -> arr[idx] = s.cstr.ptr }
+            arr
+        } else null
+        lattice_sync_v2_unsubscribe(db, ptrs, scopeKeys.size.toULong()) == LATTICE_OK
+    }
+
+    actual fun evictScope(dbHandle: Long, scopeKey: String): Boolean {
+        val db = dbHandle.toDbPtr() ?: return false
+        return lattice_evict_scope(db, scopeKey) == LATTICE_OK
+    }
+
+    actual fun syncV2SendEphemeral(
+        dbHandle: Long,
+        scopeKey: String,
+        streamId: ByteArray,
+        seq: Long,
+        payload: ByteArray
+    ): Boolean = memScoped {
+        val db = dbHandle.toDbPtr() ?: return false
+        if (streamId.size != 16) return false
+        val delta = alloc<lattice_ephemeral_delta_t>()
+        lattice_ephemeral_delta_init(delta.ptr)
+        delta.scope_key = scopeKey.cstr.ptr
+        for (i in 0 until 16) {
+            delta.stream_id[i] = streamId[i].toUByte()
+        }
+        delta.seq = seq.toULong()
+        if (payload.isNotEmpty()) {
+            val buf = allocArray<UByteVar>(payload.size)
+            for (i in payload.indices) {
+                buf[i] = payload[i].toUByte()
+            }
+            delta.payload = buf
+            delta.payload_size = payload.size.toULong()
+        }
+        lattice_sync_v2_send_ephemeral(db, delta.ptr) == LATTICE_OK
+    }
+
+    actual fun syncV2ObserveEphemeral(
+        dbHandle: Long,
+        callback: (scopeKey: String, streamId: ByteArray, seq: Long, payload: ByteArray) -> Unit
+    ): Long {
+        val db = dbHandle.toDbPtr() ?: return 0L
+        val ref = StableRef.create(callback)
+        val tok = lattice_sync_v2_observe_ephemeral(
+            db,
+            ref.asCPointer(),
+            staticCFunction { ctx, deltaPtr ->
+                if (ctx != null && deltaPtr != null) {
+                    val d = deltaPtr.pointed
+                    val sk = d.scope_key?.toKString() ?: ""
+                    val sid = ByteArray(16) { i -> d.stream_id[i].toByte() }
+                    val seqVal = d.seq.toLong()
+                    val sz = d.payload_size.toInt()
+                    val pl = if (d.payload != null && sz > 0) {
+                        val p = d.payload!!
+                        ByteArray(sz) { i -> p[i].toByte() }
+                    } else {
+                        ByteArray(0)
+                    }
+                    ctx.asStableRef<(String, ByteArray, Long, ByteArray) -> Unit>().get()
+                        .invoke(sk, sid, seqVal, pl)
+                }
+            },
+            staticCFunction { ctx ->
+                ctx?.asStableRef<(String, ByteArray, Long, ByteArray) -> Unit>()?.dispose()
+            }
+        )
+        if (tok == 0uL) ref.dispose()
+        return tok.toLong()
+    }
+
+    actual fun syncV2RemoveEphemeralObserver(dbHandle: Long, token: Long) {
+        val db = dbHandle.toDbPtr() ?: return
+        if (token != 0L) lattice_sync_v2_remove_ephemeral_observer(db, token.toULong())
+    }
+
+    actual fun syncV2GetScopeStatus(dbHandle: Long, scopeKey: String): LongArray? = memScoped {
+        val db = dbHandle.toDbPtr() ?: return null
+        val out = alloc<lattice_scope_status_t>()
+        lattice_scope_status_init(out.ptr)
+        if (lattice_sync_v2_get_scope_status(db, scopeKey, out.ptr) != LATTICE_OK) return null
+        longArrayOf(out.watermark_seq.toLong(), out.state.toLong(), if (out.pinned) 1L else 0L)
+    }
+
+    actual fun syncV2SetScopePinned(dbHandle: Long, scopeKey: String, pinned: Boolean): Boolean {
+        val db = dbHandle.toDbPtr() ?: return false
+        return lattice_sync_v2_set_scope_pinned(db, scopeKey, pinned) == LATTICE_OK
+    }
+
+    actual fun syncV2RefreshAuth(dbHandle: Long, authMode: Int, authToken: String?): Boolean {
+        val db = dbHandle.toDbPtr() ?: return false
+        return lattice_sync_v2_refresh_auth(db, authMode, authToken) == LATTICE_OK
+    }
 }

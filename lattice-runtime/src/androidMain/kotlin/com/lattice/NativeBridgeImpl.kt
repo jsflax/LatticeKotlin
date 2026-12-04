@@ -109,6 +109,8 @@ internal actual object NativeBridge {
         uploadCoalesceMs: Int,
         backgroundSyncManaged: Int,
         syncAutostart: Int,
+        localHistoryMode: Int,
+        localHistoryMaxRows: Long,
         migrationTables: Array<String>,
         migrationTransform: ((tableName: String, oldRowJson: String) -> String?)?
     ): Long = nativeOpenDbV2(
@@ -119,7 +121,8 @@ internal actual object NativeBridge {
         targetSchemaVersion, busyTimeoutMs, auditRetentionSeconds, syncIsObserver,
         uploadsEnabled, syncAuthMode, websocketSyncIdentity, pinnedServerCertSha256,
         createIfMissing, readOnly, syncFilterJson, chunkSize, maxReconnectAttempts,
-        uploadCoalesceMs, backgroundSyncManaged, syncAutostart, migrationTables, migrationTransform
+        uploadCoalesceMs, backgroundSyncManaged, syncAutostart,
+        localHistoryMode, localHistoryMaxRows, migrationTables, migrationTransform
     )
 
     actual fun closeDb(dbHandle: Long) = nativeCloseDb(dbHandle)
@@ -356,6 +359,73 @@ internal actual object NativeBridge {
     actual fun detachDb(dbHandle: Long, otherHandle: Long): Boolean = nativeDetachDb(dbHandle, otherHandle)
     actual fun lastAttachError(dbHandle: Long): String? = nativeLastAttachError(dbHandle)
 
+    // ========== ScopedLattice & Binary Sync v2 (4.0.0 / CAPI 1.3.0) ==========
+    actual fun scopedCreate(dbHandle: Long, scopeKey: String): Long =
+        nativeScopedCreate(dbHandle, scopeKey)
+    actual fun scopedRelease(scopedHandle: Long) =
+        nativeScopedRelease(scopedHandle)
+    actual fun scopedGetScopeKey(scopedHandle: Long): String? =
+        nativeScopedGetScopeKey(scopedHandle)
+    actual fun scopedAdd(scopedHandle: Long, objectHandle: Long): Long =
+        nativeScopedAdd(scopedHandle, objectHandle)
+    actual fun scopedAddPreservingGlobalId(scopedHandle: Long, objectHandle: Long, globalId: String): Long =
+        nativeScopedAddPreservingGlobalId(scopedHandle, objectHandle, globalId)
+    actual fun scopedQuery(
+        scopedHandle: Long,
+        tableName: String,
+        whereClause: String?,
+        orderBy: String?,
+        limit: Int,
+        offset: Long
+    ): LongArray = nativeScopedQuery(scopedHandle, tableName, whereClause, orderBy, limit, offset)
+    actual fun scopedCount(scopedHandle: Long, tableName: String, whereClause: String?): Int =
+        nativeScopedCount(scopedHandle, tableName, whereClause)
+
+    actual fun enableSyncV2(
+        dbHandle: Long,
+        wssEndpoint: String,
+        authMode: Int,
+        authToken: String?,
+        clientId: String?,
+        actorHash: Long,
+        schemaDigest: ByteArray?,
+        pinnedServerCertSha256: String?,
+        maxFrameBytes: Int,
+        enableZstd: Boolean,
+        enableIntern: Boolean,
+        autoReconnect: Boolean
+    ): Boolean = nativeEnableSyncV2(
+        dbHandle, wssEndpoint, authMode, authToken, clientId, actorHash,
+        schemaDigest, pinnedServerCertSha256, maxFrameBytes, enableZstd,
+        enableIntern, autoReconnect
+    )
+    actual fun disableSyncV2(dbHandle: Long): Boolean = nativeDisableSyncV2(dbHandle)
+    actual fun syncV2Subscribe(dbHandle: Long, scopeKeys: Array<String>): Boolean =
+        nativeSyncV2Subscribe(dbHandle, scopeKeys)
+    actual fun syncV2Unsubscribe(dbHandle: Long, scopeKeys: Array<String>): Boolean =
+        nativeSyncV2Unsubscribe(dbHandle, scopeKeys)
+    actual fun evictScope(dbHandle: Long, scopeKey: String): Boolean =
+        nativeEvictScope(dbHandle, scopeKey)
+    actual fun syncV2SendEphemeral(
+        dbHandle: Long,
+        scopeKey: String,
+        streamId: ByteArray,
+        seq: Long,
+        payload: ByteArray
+    ): Boolean = nativeSyncV2SendEphemeral(dbHandle, scopeKey, streamId, seq, payload)
+    actual fun syncV2ObserveEphemeral(
+        dbHandle: Long,
+        callback: (scopeKey: String, streamId: ByteArray, seq: Long, payload: ByteArray) -> Unit
+    ): Long = nativeSyncV2ObserveEphemeral(dbHandle, callback)
+    actual fun syncV2RemoveEphemeralObserver(dbHandle: Long, token: Long) =
+        nativeSyncV2RemoveEphemeralObserver(dbHandle, token)
+    actual fun syncV2GetScopeStatus(dbHandle: Long, scopeKey: String): LongArray? =
+        nativeSyncV2GetScopeStatus(dbHandle, scopeKey)
+    actual fun syncV2SetScopePinned(dbHandle: Long, scopeKey: String, pinned: Boolean): Boolean =
+        nativeSyncV2SetScopePinned(dbHandle, scopeKey, pinned)
+    actual fun syncV2RefreshAuth(dbHandle: Long, authMode: Int, authToken: String?): Boolean =
+        nativeSyncV2RefreshAuth(dbHandle, authMode, authToken)
+
     // ========== Android-Only Observer & Network Bridge Entrypoints ==========
     fun observeTable(
         dbHandle: Long,
@@ -433,6 +503,8 @@ internal actual object NativeBridge {
         uploadCoalesceMs: Int,
         backgroundSyncManaged: Int,
         syncAutostart: Int,
+        localHistoryMode: Int,
+        localHistoryMaxRows: Long,
         migrationTables: Array<String>,
         migrationTransform: Any?
     ): Long
@@ -584,4 +656,41 @@ internal actual object NativeBridge {
     private external fun nativeTriggerOnMessage(clientHandle: Long, type: Int, data: ByteArray)
     private external fun nativeTriggerOnError(clientHandle: Long, error: String)
     private external fun nativeTriggerOnClose(clientHandle: Long, code: Int, reason: String)
+
+    // ScopedLattice & Binary Sync v2 (4.0.0 / CAPI 1.3.0)
+    private external fun nativeScopedCreate(dbHandle: Long, scopeKey: String): Long
+    private external fun nativeScopedRelease(scopedHandle: Long)
+    private external fun nativeScopedGetScopeKey(scopedHandle: Long): String?
+    private external fun nativeScopedAdd(scopedHandle: Long, objectHandle: Long): Long
+    private external fun nativeScopedAddPreservingGlobalId(scopedHandle: Long, objectHandle: Long, globalId: String): Long
+    private external fun nativeScopedQuery(
+        scopedHandle: Long, tableName: String, whereClause: String?, orderBy: String?, limit: Int, offset: Long
+    ): LongArray
+    private external fun nativeScopedCount(scopedHandle: Long, tableName: String, whereClause: String?): Int
+    private external fun nativeEnableSyncV2(
+        dbHandle: Long,
+        wssEndpoint: String,
+        authMode: Int,
+        authToken: String?,
+        clientId: String?,
+        actorHash: Long,
+        schemaDigest: ByteArray?,
+        pinnedServerCertSha256: String?,
+        maxFrameBytes: Int,
+        enableZstd: Boolean,
+        enableIntern: Boolean,
+        autoReconnect: Boolean
+    ): Boolean
+    private external fun nativeDisableSyncV2(dbHandle: Long): Boolean
+    private external fun nativeSyncV2Subscribe(dbHandle: Long, scopeKeys: Array<String>): Boolean
+    private external fun nativeSyncV2Unsubscribe(dbHandle: Long, scopeKeys: Array<String>): Boolean
+    private external fun nativeEvictScope(dbHandle: Long, scopeKey: String): Boolean
+    private external fun nativeSyncV2SendEphemeral(
+        dbHandle: Long, scopeKey: String, streamId: ByteArray, seq: Long, payload: ByteArray
+    ): Boolean
+    private external fun nativeSyncV2ObserveEphemeral(dbHandle: Long, callback: Any): Long
+    private external fun nativeSyncV2RemoveEphemeralObserver(dbHandle: Long, token: Long)
+    private external fun nativeSyncV2GetScopeStatus(dbHandle: Long, scopeKey: String): LongArray?
+    private external fun nativeSyncV2SetScopePinned(dbHandle: Long, scopeKey: String, pinned: Boolean): Boolean
+    private external fun nativeSyncV2RefreshAuth(dbHandle: Long, authMode: Int, authToken: String?): Boolean
 }

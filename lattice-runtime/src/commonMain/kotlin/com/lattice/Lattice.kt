@@ -62,7 +62,9 @@ data class LatticeConfiguration(
     val uploadCoalesceMs: Int? = null,
     val backgroundSyncManaged: Boolean = false,
     val backgroundSyncMode: BackgroundSyncMode =
-        if (backgroundSyncManaged) BackgroundSyncMode.MANAGED else BackgroundSyncMode.AUTOMATIC
+        if (backgroundSyncManaged) BackgroundSyncMode.MANAGED else BackgroundSyncMode.AUTOMATIC,
+    val localHistoryMode: LocalHistoryMode? = null,
+    val localHistoryMaxRows: Long? = null
 ) {
     val effectiveBackgroundSyncManaged: Boolean
         get() = backgroundSyncManaged || backgroundSyncMode == BackgroundSyncMode.MANAGED
@@ -446,6 +448,8 @@ class Lattice(
             uploadCoalesceMs = config.uploadCoalesceMs ?: -1,
             backgroundSyncManaged = if (config.effectiveBackgroundSyncManaged) 1 else -1,
             syncAutostart = if (config.effectiveSyncAutostart) -1 else 0,
+            localHistoryMode = config.localHistoryMode?.code ?: -1,
+            localHistoryMaxRows = config.localHistoryMaxRows ?: -1L,
             migrationTables = migrationTables,
             migrationTransform = migrationCallback
         )
@@ -663,10 +667,268 @@ class Lattice(
     }
 
     fun <T : LatticeObject> objects(type: KClass<T>): Results<T> {
+        val tableName = tableNameFor(type)
+        return Results(tableName, type, this)
+    }
+
+    internal fun tableNameFor(type: KClass<out LatticeObject>): String {
         val info = modelRegistry[type]
             ?: modelRegistry.entries.find { it.key.simpleName == type.simpleName }?.value
             ?: throw LatticeException("Model type not registered: ${type.simpleName}")
-        return Results(info.tableName, type, this)
+        return info.tableName
+    }
+
+    // ========== ScopedLattice & Binary Sync v2 (4.0.0 / CAPI 1.3.0) ==========
+
+    /**
+     * Create a lightweight [ScopedLattice] view bound to [scopeKey].
+     */
+    fun scoped(scopeKey: String): ScopedLattice {
+        if (isClosed) throw LatticeClosedException()
+        require(scopeKey.isNotEmpty()) { "scopeKey must not be empty" }
+        val handle = NativeBridge.scopedCreate(dbHandle, scopeKey)
+        if (handle == 0L) {
+            throw LatticeException(NativeBridge.getLastError() ?: "Failed to create ScopedLattice('$scopeKey')")
+        }
+        if (!arena.trackScoped(handle)) {
+            throw LatticeClosedException()
+        }
+        return ScopedLattice(this, scopeKey, handle)
+    }
+
+    internal fun <T : LatticeObject> scopedAdd(scopedHandle: Long, obj: T): T {
+        if (isClosed) throw LatticeClosedException()
+        val existingHandle = obj._latticeHandle
+        if (existingHandle == 0L) {
+            throw LatticeException("Object has no native handle - was it created properly?")
+        }
+        val managedHandle = NativeBridge.scopedAdd(scopedHandle, existingHandle)
+        if (managedHandle == 0L) {
+            throw LatticeException("Failed to add scoped object: ${NativeBridge.getLastError()}")
+        }
+        obj._latticeHandle = 0L
+        NativeBridge.releaseObject(existingHandle)
+        return arena.adoptObject(obj, managedHandle)
+    }
+
+    internal fun <T : LatticeObject> scopedAdd(
+        scopedHandle: Long,
+        obj: T,
+        preservingGlobalId: String
+    ): T {
+        if (isClosed) throw LatticeClosedException()
+        val existingHandle = obj._latticeHandle
+        if (existingHandle == 0L) {
+            throw LatticeException("Object has no native handle - was it created properly?")
+        }
+        val managedHandle = NativeBridge.scopedAddPreservingGlobalId(
+            scopedHandle,
+            existingHandle,
+            preservingGlobalId
+        )
+        if (managedHandle == 0L) {
+            throw LatticeException("Failed to add scoped object with globalId: ${NativeBridge.getLastError()}")
+        }
+        obj._latticeHandle = 0L
+        NativeBridge.releaseObject(existingHandle)
+        return arena.adoptObject(obj, managedHandle)
+    }
+
+    internal fun scopedQueryCount(scopedHandle: Long, tableName: String, whereClause: String?): Int {
+        if (isClosed) return 0
+        return NativeBridge.scopedCount(scopedHandle, tableName, whereClause)
+    }
+
+    internal fun <T : LatticeObject> scopedQueryObjects(
+        scopedHandle: Long,
+        tableName: String,
+        type: KClass<T>,
+        whereClause: String?,
+        orderBy: String?,
+        limit: Int,
+        offset: Long
+    ): List<T> {
+        if (isClosed) return emptyList()
+        val handles = NativeBridge.scopedQuery(scopedHandle, tableName, whereClause, orderBy, limit, offset)
+        return wrapNativeHandles(handles, type)
+    }
+
+    /**
+     * Attach and start the binary Sync v2 engine (`lattice.sync.v2`) on this store.
+     */
+    fun enableSyncV2(config: SyncV2Config) {
+        if (isClosed) throw LatticeClosedException()
+        ensureNetworkFactoryRegistered()
+        val ok = NativeBridge.enableSyncV2(
+            dbHandle = dbHandle,
+            wssEndpoint = config.wssEndpoint,
+            authMode = config.authMode.code,
+            authToken = config.authToken,
+            clientId = config.clientId,
+            actorHash = config.actorHash,
+            schemaDigest = config.schemaDigest,
+            pinnedServerCertSha256 = config.pinnedServerCertificateSha256,
+            maxFrameBytes = config.maxFrameBytes,
+            enableZstd = config.enableZstd,
+            enableIntern = config.enableIntern,
+            autoReconnect = config.autoReconnect
+        )
+        if (!ok) {
+            throw LatticeException(NativeBridge.getLastError() ?: "Failed to enable Sync v2")
+        }
+    }
+
+    /**
+     * Stop and detach the binary Sync v2 engine on this store.
+     */
+    fun disableSyncV2() {
+        if (isClosed) return
+        if (!NativeBridge.disableSyncV2(dbHandle)) {
+            throw LatticeException(NativeBridge.getLastError() ?: "Failed to disable Sync v2")
+        }
+    }
+
+    /**
+     * Dynamically subscribe to one or more scope keys (works online or offline).
+     */
+    fun subscribe(scopeKeys: List<String>) {
+        if (isClosed) throw LatticeClosedException()
+        if (!NativeBridge.syncV2Subscribe(dbHandle, scopeKeys.toTypedArray())) {
+            throw LatticeException(NativeBridge.getLastError() ?: "Failed to subscribe to scopes")
+        }
+    }
+
+    fun subscribe(vararg scopeKeys: String) = subscribe(scopeKeys.toList())
+
+    /**
+     * Dynamically unsubscribe from one or more scope keys (works online or offline).
+     */
+    fun unsubscribe(scopeKeys: List<String>) {
+        if (isClosed) throw LatticeClosedException()
+        if (!NativeBridge.syncV2Unsubscribe(dbHandle, scopeKeys.toTypedArray())) {
+            throw LatticeException(NativeBridge.getLastError() ?: "Failed to unsubscribe from scopes")
+        }
+    }
+
+    fun unsubscribe(vararg scopeKeys: String) = unsubscribe(scopeKeys.toList())
+
+    /**
+     * Locally evict a cold scope without emitting upstream deletes (`EVICT != DELETE`).
+     */
+    fun evictScope(scopeKey: String) {
+        if (isClosed) throw LatticeClosedException()
+        if (!NativeBridge.evictScope(dbHandle, scopeKey)) {
+            throw LatticeException(NativeBridge.getLastError() ?: "Failed to evict scope '$scopeKey'")
+        }
+    }
+
+    /**
+     * Send an unlogged `EPHEMERAL_DELTA` frame over Sync v2 (zero SQLite / outbox writes).
+     */
+    fun sendEphemeral(delta: EphemeralDelta) {
+        if (isClosed) throw LatticeClosedException()
+        val ok = NativeBridge.syncV2SendEphemeral(
+            dbHandle = dbHandle,
+            scopeKey = delta.scopeKey,
+            streamId = delta.streamId,
+            seq = delta.seq,
+            payload = delta.payload
+        )
+        if (!ok) {
+            throw LatticeException(NativeBridge.getLastError() ?: "Failed to send ephemeral delta")
+        }
+    }
+
+    /**
+     * Observe inbound `EPHEMERAL_DELTA` frames from the Sync v2 transport.
+     */
+    fun observeEphemeral(callback: (EphemeralDelta) -> Unit): Cancellable {
+        if (isClosed) {
+            return object : Cancellable {
+                override fun cancel() {}
+                override val isActive: Boolean get() = false
+            }
+        }
+        val owner = this
+        val token = NativeBridge.syncV2ObserveEphemeral(dbHandle) { scopeKey, streamId, seq, payload ->
+            if (!owner.isClosed) {
+                callback(EphemeralDelta(scopeKey = scopeKey, streamId = streamId, seq = seq, payload = payload))
+            }
+        }
+        if (token == 0L) {
+            throw LatticeException(NativeBridge.getLastError() ?: "Failed to observe ephemeral deltas")
+        }
+        return object : Cancellable {
+            @Volatile
+            private var cancelled = false
+
+            override val isActive: Boolean
+                get() = !cancelled && !owner.isClosed
+
+            override fun cancel() {
+                if (cancelled) return
+                cancelled = true
+                if (!owner.isClosed) {
+                    NativeBridge.syncV2RemoveEphemeralObserver(owner.dbHandle, token)
+                }
+            }
+        }
+    }
+
+    /**
+     * Cold Flow emitting inbound `EPHEMERAL_DELTA` frames over Sync v2.
+     */
+    val ephemeralDeltaFlow: Flow<EphemeralDelta>
+        get() = callbackFlow {
+            val owner = this@Lattice
+            if (owner.isClosed) {
+                close()
+                return@callbackFlow
+            }
+            val token = owner.observeEphemeral { delta ->
+                trySend(delta)
+            }
+            awaitClose {
+                token.cancel()
+            }
+        }
+
+    /**
+     * Inspect persisted local watermark, subscription state, and pin flag for [scopeKey].
+     */
+    fun scopeStatus(scopeKey: String): ScopeStatus {
+        if (isClosed) throw LatticeClosedException()
+        val arr = NativeBridge.syncV2GetScopeStatus(dbHandle, scopeKey)
+            ?: throw LatticeException(NativeBridge.getLastError() ?: "Failed to query scope status for '$scopeKey'")
+        return ScopeStatus(
+            scopeKey = scopeKey,
+            watermarkSeq = arr.getOrElse(0) { 0L },
+            state = ScopeState.fromCode(arr.getOrElse(1) { 0L }.toInt()),
+            pinned = arr.getOrElse(2) { 0L } != 0L
+        )
+    }
+
+    /**
+     * Mark or unmark [scopeKey] as pinned (exempt from cold-scope LRU eviction).
+     */
+    fun setScopePinned(scopeKey: String, pinned: Boolean) {
+        if (isClosed) throw LatticeClosedException()
+        if (!NativeBridge.syncV2SetScopePinned(dbHandle, scopeKey, pinned)) {
+            throw LatticeException(NativeBridge.getLastError() ?: "Failed to set pinned=$pinned for '$scopeKey'")
+        }
+    }
+
+    /**
+     * Rotate Sync v2 credentials in-place without dropping the WebSocket connection.
+     */
+    fun refreshSyncAuth(
+        authToken: String? = null,
+        authMode: SyncV2AuthMode = SyncV2AuthMode.BEARER
+    ) {
+        if (isClosed) throw LatticeClosedException()
+        if (!NativeBridge.syncV2RefreshAuth(dbHandle, authMode.code, authToken)) {
+            throw LatticeException(NativeBridge.getLastError() ?: "Failed to refresh Sync v2 auth")
+        }
     }
 
     internal fun queryCount(tableName: String, whereClause: String?): Int {
