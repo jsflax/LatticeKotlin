@@ -30,6 +30,7 @@ private object JniWireV2Codec {
     const val OP_HELLO: Byte = 0x01
     const val OP_AUTH_REFRESH: Byte = 0x02
     const val OP_SUBSCRIBE: Byte = 0x03
+    const val OP_UPLOAD_TX: Byte = 0x05
     const val OP_EPHEMERAL_DELTA: Byte = 0x07
     const val OP_HELLO_ACK: Byte = 0x81.toByte()
     const val OP_SUB_ACK: Byte = 0x82.toByte()
@@ -124,7 +125,9 @@ private object JniWireV2Codec {
     }
 }
 
-private class MockSyncV2JniWebSocket : LatticeWebSocket {
+private class MockSyncV2JniWebSocket(
+    private val autoHandshake: Boolean = true
+) : LatticeWebSocket {
     @Volatile
     private var wsState: WebSocketState = WebSocketState.CLOSED
     val sentFrames = CopyOnWriteArrayList<Pair<WebSocketMessageType, ByteArray>>()
@@ -151,6 +154,7 @@ private class MockSyncV2JniWebSocket : LatticeWebSocket {
     override fun send(type: WebSocketMessageType, data: ByteArray) {
         sentFrames += type to data.copyOf()
         if (
+            autoHandshake &&
             type == WebSocketMessageType.BINARY &&
             data.size >= 4 &&
             data[0] == JniWireV2Codec.MAGIC &&
@@ -293,5 +297,88 @@ class LatticeJni400SyncV2Test {
         assertFailsWith<LatticeClosedException> {
             escaped.where { it.int("score") gte 0 }.toList()
         }
+    }
+
+    @Test
+    fun `jni local writes capture into outbox v2 and rollback does not`() {
+        val localSockets = CopyOnWriteArrayList<MockSyncV2JniWebSocket>()
+        LatticeNetworkBridge.setGlobalFactory(object : LatticeWebSocketFactory {
+            override fun createWebSocket(): LatticeWebSocket =
+                MockSyncV2JniWebSocket(autoHandshake = false).also { localSockets += it }
+        })
+
+        val db = Lattice(
+            LatticeConfiguration(
+                path = freshDbFile("outbox_v2_jni").absolutePath,
+                localHistoryMode = LocalHistoryMode.NONE
+            ),
+            JniScopedItem::class
+        ).also { openDbs += it }
+
+        db.enableSyncV2(
+            SyncV2Config(
+                wssEndpoint = "ws://localhost:9994/sync/v2",
+                authMode = SyncV2AuthMode.BEARER,
+                authToken = "jni-outbox-tok",
+                clientId = "jni-outbox-client",
+                enableZstd = false,
+                enableIntern = false,
+                autoReconnect = false
+            )
+        )
+
+        val ws = localSockets.single()
+        assertTrue(JniWireV2Codec.OP_HELLO in ws.sentOpcodes())
+        val helloReqId = ws.sentFrames.first().second[3]
+
+        val rbScope = db.scoped("room:rollback")
+        assertFailsWith<IllegalStateException> {
+            db.transaction {
+                rbScope.add(JniScopedItem().apply { slug = "jni-rb"; title = "Rolled Back"; score = 1 })
+                throw IllegalStateException("abort-jni-txn")
+            }
+        }
+        assertEquals(0, rbScope.count<JniScopedItem>())
+        assertEquals(
+            0,
+            NativeBridge.queryCount(db.nativeDbHandle, "_lattice_sync_outbox_v2", "scope_key = 'room:rollback'")
+        )
+
+        val alpha = db.scoped("room:alpha")
+        val item = alpha.add(JniScopedItem().apply { slug = "jni-a1"; title = "Initial"; score = 10 })
+        item.title = "Updated"
+
+        val beta = db.scoped("room:beta")
+        val b1 = db.transaction {
+            val first = beta.add(JniScopedItem().apply { slug = "jni-b1"; title = "Beta 1"; score = 20 })
+            beta.add(JniScopedItem().apply { slug = "jni-b2"; title = "Beta 2"; score = 30 })
+            first
+        }
+        db.remove(b1)
+
+        assertEquals(0, NativeBridge.queryCount(db.nativeDbHandle, "AuditLog", null))
+        assertTrue(
+            NativeBridge.queryCount(
+                db.nativeDbHandle,
+                "_lattice_sync_outbox_v2",
+                "scope_key = 'room:alpha' AND hlc > 0 AND length(instructions_blob) > 0 AND in_flight = 0"
+            ) >= 1
+        )
+        assertTrue(
+            NativeBridge.queryCount(
+                db.nativeDbHandle,
+                "_lattice_sync_outbox_v2",
+                "scope_key = 'room:beta' AND hlc > 0 AND length(instructions_blob) > 0 AND in_flight = 0"
+            ) >= 1
+        )
+        assertEquals(
+            0,
+            NativeBridge.queryCount(db.nativeDbHandle, "_lattice_sync_outbox_v2", "scope_key = 'room:rollback'")
+        )
+
+        ws.deliverBinary(JniWireV2Codec.helloAck(reqId = helloReqId))
+        assertTrue(JniWireV2Codec.OP_UPLOAD_TX in ws.sentOpcodes())
+
+        db.disableSyncV2()
     }
 }

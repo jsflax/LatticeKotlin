@@ -42,6 +42,7 @@ private object WireV2TestCodec {
     const val OP_AUTH_REFRESH: Byte = 0x02
     const val OP_SUBSCRIBE: Byte = 0x03
     const val OP_UNSUBSCRIBE: Byte = 0x04
+    const val OP_UPLOAD_TX: Byte = 0x05
     const val OP_EPHEMERAL_DELTA: Byte = 0x07
     const val OP_HELLO_ACK: Byte = 0x81.toByte()
     const val OP_SUB_ACK: Byte = 0x82.toByte()
@@ -149,7 +150,9 @@ private object WireV2TestCodec {
     }
 }
 
-private class MockSyncV2NativeWebSocket : LatticeWebSocket {
+private class MockSyncV2NativeWebSocket(
+    private val autoHandshake: Boolean = true
+) : LatticeWebSocket {
     private var currentState: WebSocketState = WebSocketState.CLOSED
     val connectedUrls = mutableListOf<String>()
     val sentFrames = mutableListOf<Pair<WebSocketMessageType, ByteArray>>()
@@ -176,6 +179,7 @@ private class MockSyncV2NativeWebSocket : LatticeWebSocket {
     override fun send(type: WebSocketMessageType, data: ByteArray) {
         sentFrames += type to data.copyOf()
         if (
+            autoHandshake &&
             type == WebSocketMessageType.BINARY &&
             data.size >= 4 &&
             data[0] == WireV2TestCodec.MAGIC &&
@@ -381,13 +385,21 @@ class Lattice400SyncV2NativeTests {
         assertEquals(0L, afterEvict.watermarkSeq)
         assertEquals(ScopeState.UNSUBSCRIBED, afterEvict.state)
 
-        // EVICT != DELETE: zero new DELETE entries in AuditLog, UNSUBSCRIBE sent
+        // EVICT != DELETE: zero new DELETE entries in AuditLog, zero outbox rows, UNSUBSCRIBE sent
         val deleteAuditAfter = NativeBridge.queryCount(
             db.nativeDbHandle,
             "AuditLog",
             "operation = 'DELETE'"
         )
         assertEquals(deleteAuditBefore, deleteAuditAfter)
+        assertEquals(
+            0,
+            NativeBridge.queryCount(
+                db.nativeDbHandle,
+                "_lattice_sync_outbox_v2",
+                "scope_key = 'room:cold'"
+            )
+        )
         assertTrue(WireV2TestCodec.OP_UNSUBSCRIBE in ws.sentOpcodes())
 
         db.disableSyncV2()
@@ -578,5 +590,92 @@ class Lattice400SyncV2NativeTests {
         }
         assertFailsWith<LatticeClosedException> { escapedResults.deleteAll() }
         assertFailsWith<LatticeClosedException> { escapedResults.observe {} }
+    }
+
+    @Test
+    fun testLocalWritesCaptureIntoOutboxV2AndRollbackDoesNot() {
+        val sockets = mutableListOf<MockSyncV2NativeWebSocket>()
+        val db = Lattice(
+            LatticeConfiguration(
+                path = freshPath("outbox_v2_capture"),
+                localHistoryMode = LocalHistoryMode.NONE
+            ),
+            NativeScopedItem::class
+        ).also { dbs += it }
+
+        LatticeNetworkBridge.setGlobalFactory(object : LatticeWebSocketFactory {
+            override fun createWebSocket(): LatticeWebSocket =
+                MockSyncV2NativeWebSocket(autoHandshake = false).also { sockets += it }
+        })
+
+        db.enableSyncV2(
+            SyncV2Config(
+                wssEndpoint = "ws://localhost:9995/sync/v2",
+                authMode = SyncV2AuthMode.BEARER,
+                authToken = "tok-outbox",
+                clientId = "kt-outbox-test",
+                enableZstd = false,
+                enableIntern = false,
+                autoReconnect = false
+            )
+        )
+
+        val ws = sockets.single()
+        assertTrue(WireV2TestCodec.OP_HELLO in ws.sentOpcodes())
+        val helloReqId = ws.sentFrames.first().second[3]
+
+        // 1. Rolled-back transaction must NOT enqueue into _lattice_sync_outbox_v2
+        val rbScope = db.scoped("room:rollback")
+        assertFailsWith<IllegalStateException> {
+            db.transaction {
+                rbScope.add(NativeScopedItem().apply { slug = "rb-1"; title = "Rolled Back"; score = 1 })
+                throw IllegalStateException("abort-txn")
+            }
+        }
+        assertEquals(0, rbScope.count<NativeScopedItem>())
+        assertEquals(
+            0,
+            NativeBridge.queryCount(db.nativeDbHandle, "_lattice_sync_outbox_v2", "scope_key = 'room:rollback'")
+        )
+
+        // 2. Committed inserts, managed update, batched transaction, and remove capture into _lattice_sync_outbox_v2
+        val alpha = db.scoped("room:alpha")
+        val beta = db.scoped("room:beta")
+
+        val a1 = alpha.add(NativeScopedItem().apply { slug = "a-1"; title = "Alpha Initial"; score = 10 })
+        a1.title = "Alpha Updated"
+
+        val b1 = db.transaction {
+            val first = beta.add(NativeScopedItem().apply { slug = "b-1"; title = "Beta One"; score = 20 })
+            beta.add(NativeScopedItem().apply { slug = "b-2"; title = "Beta Two"; score = 30 })
+            first
+        }
+        db.remove(b1)
+
+        assertEquals(0, NativeBridge.queryCount(db.nativeDbHandle, "AuditLog", null))
+        assertTrue(
+            NativeBridge.queryCount(
+                db.nativeDbHandle,
+                "_lattice_sync_outbox_v2",
+                "scope_key = 'room:alpha' AND hlc > 0 AND length(instructions_blob) > 0 AND in_flight = 0"
+            ) >= 1
+        )
+        assertTrue(
+            NativeBridge.queryCount(
+                db.nativeDbHandle,
+                "_lattice_sync_outbox_v2",
+                "scope_key = 'room:beta' AND hlc > 0 AND length(instructions_blob) > 0 AND in_flight = 0"
+            ) >= 1
+        )
+        assertEquals(
+            0,
+            NativeBridge.queryCount(db.nativeDbHandle, "_lattice_sync_outbox_v2", "scope_key = 'room:rollback'")
+        )
+
+        // 3. Completing HELLO_ACK flushes buffered outbox_v2 rows via UPLOAD_TX (0x05)
+        ws.deliverBinary(WireV2TestCodec.helloAck(reqId = helloReqId))
+        assertTrue(WireV2TestCodec.OP_UPLOAD_TX in ws.sentOpcodes())
+
+        db.disableSyncV2()
     }
 }
