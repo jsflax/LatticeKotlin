@@ -40,6 +40,7 @@ internal class NativeHandleArena {
     private val lock = ArenaLock()
     private val objectHandles = HashSet<Long>()
     private val linkListHandles = HashSet<Long>()
+    private val scopedHandles = HashSet<Long>()
     private var closed = false
 
     val isClosed: Boolean
@@ -112,6 +113,33 @@ internal class NativeHandleArena {
         }
     }
 
+    fun trackScoped(scopedHandle: Long): Boolean {
+        if (scopedHandle == 0L) return false
+        val accepted = lock.withLock {
+            if (closed) {
+                false
+            } else {
+                scopedHandles.add(scopedHandle)
+                true
+            }
+        }
+        if (!accepted) {
+            NativeBridge.scopedRelease(scopedHandle)
+            return false
+        }
+        return true
+    }
+
+    fun reapScoped(scopedHandle: Long) {
+        if (scopedHandle == 0L) return
+        val shouldRelease = lock.withLock {
+            !closed && scopedHandles.remove(scopedHandle)
+        }
+        if (shouldRelease) {
+            NativeBridge.scopedRelease(scopedHandle)
+        }
+    }
+
     fun closeAndDrain() {
         val drained = lock.withLock {
             if (closed) {
@@ -120,12 +148,17 @@ internal class NativeHandleArena {
                 closed = true
                 val o = objectHandles.toLongArray()
                 val l = linkListHandles.toLongArray()
+                val s = scopedHandles.toLongArray()
                 objectHandles.clear()
                 linkListHandles.clear()
-                o to l
+                scopedHandles.clear()
+                Triple(o, l, s)
             }
         } ?: return
-        val (objs, lists) = drained
+        val (objs, lists, scopeds) = drained
+        for (h in scopeds) {
+            NativeBridge.scopedRelease(h)
+        }
         for (h in lists) {
             NativeBridge.linkListRelease(h)
         }

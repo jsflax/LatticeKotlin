@@ -72,6 +72,8 @@ internal expect object NativeBridge {
         uploadCoalesceMs: Int,
         backgroundSyncManaged: Int,
         syncAutostart: Int,
+        localHistoryMode: Int,
+        localHistoryMaxRows: Long,
         migrationTables: Array<String>,
         migrationTransform: ((tableName: String, oldRowJson: String) -> String?)?
     ): Long
@@ -267,4 +269,55 @@ internal expect object NativeBridge {
     fun attachDb(dbHandle: Long, otherHandle: Long): Boolean
     fun detachDb(dbHandle: Long, otherHandle: Long): Boolean
     fun lastAttachError(dbHandle: Long): String?
+
+    // ========== ScopedLattice & Binary Sync v2 (4.0.0 / CAPI 1.3.0) ==========
+    fun scopedCreate(dbHandle: Long, scopeKey: String): Long
+    fun scopedRelease(scopedHandle: Long)
+    fun scopedGetScopeKey(scopedHandle: Long): String?
+    fun scopedAdd(scopedHandle: Long, objectHandle: Long): Long
+    fun scopedAddPreservingGlobalId(scopedHandle: Long, objectHandle: Long, globalId: String): Long
+    fun scopedQuery(
+        scopedHandle: Long,
+        tableName: String,
+        whereClause: String?,
+        orderBy: String?,
+        limit: Int,
+        offset: Long
+    ): LongArray
+    fun scopedCount(scopedHandle: Long, tableName: String, whereClause: String?): Int
+
+    fun enableSyncV2(
+        dbHandle: Long,
+        wssEndpoint: String,
+        authMode: Int,
+        authToken: String?,
+        clientId: String?,
+        actorHash: Long,
+        schemaDigest: ByteArray?,
+        pinnedServerCertSha256: String?,
+        maxFrameBytes: Int,
+        enableZstd: Boolean,
+        enableIntern: Boolean,
+        autoReconnect: Boolean
+    ): Boolean
+    fun disableSyncV2(dbHandle: Long): Boolean
+    fun syncV2Subscribe(dbHandle: Long, scopeKeys: Array<String>): Boolean
+    fun syncV2Unsubscribe(dbHandle: Long, scopeKeys: Array<String>): Boolean
+    fun evictScope(dbHandle: Long, scopeKey: String): Boolean
+    fun syncV2SendEphemeral(
+        dbHandle: Long,
+        scopeKey: String,
+        streamId: ByteArray,
+        seq: Long,
+        payload: ByteArray
+    ): Boolean
+    fun syncV2ObserveEphemeral(
+        dbHandle: Long,
+        callback: (scopeKey: String, streamId: ByteArray, seq: Long, payload: ByteArray) -> Unit
+    ): Long
+    fun syncV2RemoveEphemeralObserver(dbHandle: Long, token: Long)
+    /** Returns `[watermarkSeq, stateCode, pinnedInt]` or null on error. */
+    fun syncV2GetScopeStatus(dbHandle: Long, scopeKey: String): LongArray?
+    fun syncV2SetScopePinned(dbHandle: Long, scopeKey: String, pinned: Boolean): Boolean
+    fun syncV2RefreshAuth(dbHandle: Long, authMode: Int, authToken: String?): Boolean
 }

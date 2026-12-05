@@ -21,14 +21,31 @@ class Results<T : LatticeObject>(
     internal val limitValue: Int? = null,
     internal val offsetValue: Int? = null,
     internal val distinctBy: String? = null,
-    internal val groupBy: String? = null
+    internal val groupBy: String? = null,
+    internal val scoped: ScopedLattice? = null,
+    internal val scopeKey: String? = scoped?.scopeKey
 ) : Iterable<T> {
 
+    private fun requireScopedOpenHandle(): Long? = scoped?.requireOpenHandle()
+
+    private fun scopeFilteredWhere(clause: String? = whereClause): String? {
+        val sk = scopeKey ?: return clause
+        val escaped = sk.replace("'", "''")
+        val pred = "scopeKey = '$escaped'"
+        return if (clause != null) "($pred) AND ($clause)" else pred
+    }
+
     val count: Int
-        get() = if (distinctBy != null || groupBy != null) {
-            lattice.queryCountDistinct(tableName, whereClause, groupBy, distinctBy)
-        } else {
-            lattice.queryCount(tableName, whereClause)
+        get() {
+            val h = requireScopedOpenHandle()
+            return when {
+                distinctBy != null || groupBy != null ->
+                    lattice.queryCountDistinct(tableName, scopeFilteredWhere(), groupBy, distinctBy)
+                h != null ->
+                    lattice.scopedQueryCount(h, tableName, whereClause)
+                else ->
+                    lattice.queryCount(tableName, whereClause)
+            }
         }
 
     operator fun get(index: Int): T {
@@ -41,19 +58,28 @@ class Results<T : LatticeObject>(
     }
 
     private fun fetchSlice(limit: Int, offset: Long): List<T> {
+        val h = requireScopedOpenHandle()
         val effectiveDistinct = distinctBy ?: groupBy
-        return if (effectiveDistinct != null) {
-            lattice.queryDistinctObjects(
+        return when {
+            effectiveDistinct != null -> lattice.queryDistinctObjects(
                 tableName = tableName,
                 type = type,
                 distinctBy = effectiveDistinct,
+                whereClause = scopeFilteredWhere(),
+                orderBy = orderByClause,
+                limit = limit,
+                offset = offset
+            )
+            h != null -> lattice.scopedQueryObjects(
+                scopedHandle = h,
+                tableName = tableName,
+                type = type,
                 whereClause = whereClause,
                 orderBy = orderByClause,
                 limit = limit,
                 offset = offset
             )
-        } else {
-            lattice.queryObjects(
+            else -> lattice.queryObjects(
                 tableName = tableName,
                 type = type,
                 whereClause = whereClause,
@@ -103,7 +129,10 @@ class Results<T : LatticeObject>(
         } else {
             newWhereClause
         }
-        return Results(tableName, type, lattice, combinedWhere, orderByClause, limitValue, offsetValue, distinctBy = distinctBy, groupBy = groupBy)
+        return Results(
+            tableName, type, lattice, combinedWhere, orderByClause, limitValue, offsetValue,
+            distinctBy = distinctBy, groupBy = groupBy, scoped = scoped, scopeKey = scopeKey
+        )
     }
 
     fun orderBy(property: String, order: SortOrder = SortOrder.ASCENDING): Results<T> {
@@ -117,20 +146,35 @@ class Results<T : LatticeObject>(
         } else {
             newOrderBy
         }
-        return Results(tableName, type, lattice, whereClause, combinedOrderBy, limitValue, offsetValue, distinctBy = distinctBy, groupBy = groupBy)
+        return Results(
+            tableName, type, lattice, whereClause, combinedOrderBy, limitValue, offsetValue,
+            distinctBy = distinctBy, groupBy = groupBy, scoped = scoped, scopeKey = scopeKey
+        )
     }
 
     fun limit(count: Int): Results<T> =
-        Results(tableName, type, lattice, whereClause, orderByClause, count, offsetValue, distinctBy = distinctBy, groupBy = groupBy)
+        Results(
+            tableName, type, lattice, whereClause, orderByClause, count, offsetValue,
+            distinctBy = distinctBy, groupBy = groupBy, scoped = scoped, scopeKey = scopeKey
+        )
 
     fun offset(count: Int): Results<T> =
-        Results(tableName, type, lattice, whereClause, orderByClause, limitValue, count, distinctBy = distinctBy, groupBy = groupBy)
+        Results(
+            tableName, type, lattice, whereClause, orderByClause, limitValue, count,
+            distinctBy = distinctBy, groupBy = groupBy, scoped = scoped, scopeKey = scopeKey
+        )
 
     fun distinct(by: String): Results<T> =
-        Results(tableName, type, lattice, whereClause, orderByClause, limitValue, offsetValue, distinctBy = by, groupBy = groupBy)
+        Results(
+            tableName, type, lattice, whereClause, orderByClause, limitValue, offsetValue,
+            distinctBy = by, groupBy = groupBy, scoped = scoped, scopeKey = scopeKey
+        )
 
     fun group(by: String): Results<T> =
-        Results(tableName, type, lattice, whereClause, orderByClause, limitValue, offsetValue, distinctBy = distinctBy, groupBy = by)
+        Results(
+            tableName, type, lattice, whereClause, orderByClause, limitValue, offsetValue,
+            distinctBy = distinctBy, groupBy = by, scoped = scoped, scopeKey = scopeKey
+        )
 
     fun matching(query: String, on: String): Results<T> {
         val escaped = query.replace("'", "''")
@@ -141,7 +185,10 @@ class Results<T : LatticeObject>(
         } else {
             ftsWhere
         }
-        return Results(tableName, type, lattice, combinedWhere, orderByClause, limitValue, offsetValue, distinctBy = distinctBy, groupBy = groupBy)
+        return Results(
+            tableName, type, lattice, combinedWhere, orderByClause, limitValue, offsetValue,
+            distinctBy = distinctBy, groupBy = groupBy, scoped = scoped, scopeKey = scopeKey
+        )
     }
 
     fun matching(query: TextQuery, on: String): Results<T> =
@@ -156,6 +203,7 @@ class Results<T : LatticeObject>(
         k: Int,
         metric: DistanceMetric = DistanceMetric.L2
     ): List<NearestMatch<T>> {
+        requireScopedOpenHandle()
         if (k <= 0) return emptyList()
         return lattice.queryNearest(
             tableName = tableName,
@@ -164,7 +212,7 @@ class Results<T : LatticeObject>(
             queryVectorBytes = to.toByteArray(),
             k = k,
             metric = metric,
-            whereClause = whereClause
+            whereClause = scopeFilteredWhere()
         )
     }
 
@@ -177,17 +225,20 @@ class Results<T : LatticeObject>(
         maxLat: Double,
         minLon: Double,
         maxLon: Double
-    ): List<T> = lattice.queryWithinBounds(
-        tableName = tableName,
-        type = type,
-        columnName = on,
-        minLat = minLat,
-        maxLat = maxLat,
-        minLon = minLon,
-        maxLon = maxLon,
-        whereClause = whereClause,
-        limit = (limitValue ?: 0).toLong()
-    )
+    ): List<T> {
+        requireScopedOpenHandle()
+        return lattice.queryWithinBounds(
+            tableName = tableName,
+            type = type,
+            columnName = on,
+            minLat = minLat,
+            maxLat = maxLat,
+            minLon = minLon,
+            maxLon = maxLon,
+            whereClause = scopeFilteredWhere(),
+            limit = (limitValue ?: 0).toLong()
+        )
+    }
 
     fun first(): T? {
         val objects = fetchSlice(limit = 1, offset = (offsetValue ?: 0).toLong())
@@ -207,14 +258,17 @@ class Results<T : LatticeObject>(
     fun toCachedList(): List<T> =
         toList().onEach { it.enableRowCache() }
 
-    fun deleteAll(): Int =
-        lattice.deleteWhere(tableName, whereClause)
+    fun deleteAll(): Int {
+        requireScopedOpenHandle()
+        return lattice.deleteWhere(tableName, scopeFilteredWhere())
+    }
 
     fun observe(callback: (CollectionChange) -> Unit): Cancellable {
+        requireScopedOpenHandle()
         return ObserverRegistry.observeTable(
             dbHandle = lattice.nativeDbHandle,
             tableName = tableName,
-            whereClause = whereClause,
+            whereClause = scopeFilteredWhere(),
             callback = callback
         )
     }
@@ -244,7 +298,7 @@ fun <T : LatticeObject> Results<T>.asFlow(
     }
 }.conflate().map {
     withContext(queryDispatcher) {
-        if (lattice.isClosed) {
+        if (lattice.isClosed || scoped?.isClosed == true) {
             emptyList()
         } else {
             val rows = toList()
@@ -279,6 +333,6 @@ fun Results<*>.countFlow(
     }
 }.conflate().map {
     withContext(queryDispatcher) {
-        if (lattice.isClosed) 0 else count
+        if (lattice.isClosed || scoped?.isClosed == true) 0 else count
     }
 }
